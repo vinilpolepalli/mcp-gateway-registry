@@ -219,3 +219,78 @@ class TestMalformedInput:
 
         with pytest.raises(MetadataLimitError, match="nests 50 levels deep"):
             validate_metadata_limits(metadata)
+
+
+@pytest.mark.unit
+class TestNonFiniteNumbers:
+    """NaN and Infinity are not JSON; a response carrying them fails with a 500."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [float("nan"), float("inf"), float("-inf")],
+        ids=["nan", "inf", "-inf"],
+    )
+    @pytest.mark.parametrize(
+        "wrap",
+        [lambda v: {"a": v}, lambda v: {"a": {"b": [1, v]}}, lambda v: [v]],
+        ids=["top-level", "nested", "list"],
+    )
+    def test_non_finite_float_is_a_limit_error(self, value, wrap):
+        with pytest.raises(MetadataLimitError, match="not a valid JSON number"):
+            validate_metadata_limits(wrap(value), subject="metadata")
+
+    def test_scalar_nan_is_a_limit_error(self):
+        with pytest.raises(MetadataLimitError, match="not a valid JSON number"):
+            validate_metadata_limits(float("nan"))
+
+    def test_size_measurement_refuses_non_finite(self):
+        with pytest.raises(ValueError, match="JSON compliant"):
+            metadata_serialized_size({"a": float("inf")})
+
+    def test_finite_floats_still_pass(self):
+        validate_metadata_limits({"a": 1.5, "b": [0.0, -2e300]})
+
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+    @pytest.mark.parametrize("template", ['{"a": %s}', '{"a": {"b": [1, %s]}}'])
+    def test_parse_rejects_non_finite_literals(self, literal, template):
+        with pytest.raises(MetadataLimitError, match="not a valid JSON number"):
+            parse_metadata_json(template % literal)
+
+    def test_oversized_number_is_caught_by_the_validator(self):
+        """1e999 decodes to inf without reaching the NaN hook; validation rejects it."""
+        metadata = parse_metadata_json('{"a": 1e999}')
+
+        with pytest.raises(MetadataLimitError, match="not a valid JSON number"):
+            validate_metadata_limits(metadata)
+
+    def test_pydantic_request_model_rejects_it_with_a_422(self):
+        """A body model that routes through the validator yields a 422, not a 500."""
+        from fastapi import FastAPI
+        from fastapi.exceptions import RequestValidationError
+        from fastapi.testclient import TestClient
+
+        from registry.api.ard_routes import ard_validation_exception_handler
+        from registry.schemas.server_update_models import ServerUpdateRequest
+
+        app = FastAPI()
+        app.add_exception_handler(RequestValidationError, ard_validation_exception_handler)
+
+        @app.put("/servers")
+        def _update(body: ServerUpdateRequest) -> dict:
+            return {"metadata": body.metadata}
+
+        client = TestClient(app)
+        response = client.put(
+            "/servers",
+            content='{"server_name": "s", "description": "d", "metadata": {"a": NaN}}',
+            headers={"content-type": "application/json"},
+        )
+
+        assert response.status_code == 422
+        assert "not a valid JSON number" in response.text
+
+        ok = client.put(
+            "/servers",
+            json={"server_name": "s", "description": "d", "metadata": {"a": 1.5}},
+        )
+        assert ok.status_code == 200

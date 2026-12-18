@@ -21,7 +21,7 @@ Size is measured on compact JSON (``separators=(",", ":")``) with
 (an accented letter is 2 bytes, most emoji 4) rather than as a 6-byte ``\\uXXXX``
 escape. Whitespace a client happens to send does not count against the limit.
 
-Two malformed inputs are reported as limit errors rather than crashing the
+Three malformed inputs are reported as limit errors rather than crashing the
 caller:
 
 - Text that is not valid Unicode. JSON lets a client send an unpaired UTF-16
@@ -31,6 +31,11 @@ caller:
   ``RecursionError`` before any depth check can run (on Python versions with
   that decoder limit). ``parse_metadata_json`` turns this into the depth error;
   if decoding succeeds, ``validate_metadata_limits`` enforces the same cap.
+- NaN and Infinity. Python's decoder accepts these literals, but they are not
+  JSON, and a response carrying one fails with "Out of range float values are
+  not JSON compliant" (a 500). ``parse_metadata_json`` rejects the literals and
+  ``validate_metadata_limits`` rejects any non-finite float, including one the
+  decoder produced from an oversized number such as ``1e999``.
 """
 
 import json
@@ -38,6 +43,11 @@ from typing import Any
 
 MAX_METADATA_BYTES: int = 10240
 MAX_METADATA_DEPTH: int = 8
+
+
+_NON_FINITE_MESSAGE = (
+    "{subject} contains {value}, which is not a valid JSON number. Use finite numbers only."
+)
 
 
 class MetadataLimitError(ValueError):
@@ -73,6 +83,8 @@ def metadata_serialized_size(
     Raises:
         UnicodeEncodeError: If a key or value holds an unpaired surrogate.
             ``validate_metadata_limits`` reports this as a MetadataLimitError.
+        ValueError: If a value is NaN or Infinity, which JSON cannot represent.
+            ``validate_metadata_limits`` reports this as a MetadataLimitError.
 
     Example:
         >>> metadata_serialized_size({"team": "é"})
@@ -85,6 +97,7 @@ def metadata_serialized_size(
         ensure_ascii=False,
         separators=(",", ":"),
         default=str,
+        allow_nan=False,
     )
     return len(encoded.encode("utf-8"))
 
@@ -115,6 +128,13 @@ def metadata_depth(
     return max_depth
 
 
+def _reject_non_finite(
+    constant: str,
+) -> Any:
+    """Refuse the ``NaN`` and ``Infinity`` literals Python's decoder accepts."""
+    raise MetadataLimitError(_NON_FINITE_MESSAGE.format(subject="metadata", value=constant))
+
+
 def parse_metadata_json(
     raw: str,
 ) -> Any:
@@ -134,10 +154,11 @@ def parse_metadata_json(
     Raises:
         json.JSONDecodeError: If ``raw`` is not valid JSON, unchanged so callers
             keep their existing invalid-JSON response.
-        MetadataLimitError: If ``raw`` nests too deeply for the decoder to read.
+        MetadataLimitError: If ``raw`` nests too deeply for the decoder to read,
+            or holds ``NaN``, ``Infinity`` or ``-Infinity``.
     """
     try:
-        return json.loads(raw)
+        return json.loads(raw, parse_constant=_reject_non_finite)
     except RecursionError as e:
         raise MetadataLimitError(
             f"metadata nests too deeply to decode, over the limit of "
@@ -162,7 +183,8 @@ def validate_metadata_limits(
 
     Raises:
         MetadataLimitError: Naming the limit that was broken, the limit and the
-            measured value, or saying the text is not valid Unicode. The message
+            measured value, or saying the text is not valid Unicode or holds NaN
+            or Infinity. The message
             never echoes the offending text.
     """
     if not metadata:
@@ -181,6 +203,10 @@ def validate_metadata_limits(
         raise MetadataLimitError(
             f"{subject} contains text that is not valid Unicode (an unpaired "
             "UTF-16 surrogate such as \\ud800). Remove or correct it."
+        ) from e
+    except ValueError as e:
+        raise MetadataLimitError(
+            _NON_FINITE_MESSAGE.format(subject=subject, value="NaN or Infinity")
         ) from e
     if size > MAX_METADATA_BYTES:
         raise MetadataLimitError(

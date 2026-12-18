@@ -243,11 +243,13 @@ async def ard_validation_exception_handler(request: Request, exc: RequestValidat
         )
     try:
         return await _default_validation_handler(request, exc)
-    except UnicodeEncodeError:
+    except ValueError:
         # Pydantic includes the rejected input in validation errors. An unpaired
-        # surrogate in that input cannot be rendered by JSONResponse as UTF-8,
-        # turning an ordinary 422 into a 500. Keep the field/error details but
-        # avoid echoing the unrenderable raw input in this exceptional case.
+        # surrogate (UnicodeEncodeError) or a NaN/Infinity float (ValueError, "Out
+        # of range float values are not JSON compliant") in that input cannot be
+        # rendered by JSONResponse, turning an ordinary 422 into a 500. Keep the
+        # field/error details but avoid echoing the unrenderable raw input in
+        # this exceptional case.
         errors_without_input = [
             {key: value for key, value in error.items() if key != "input"} for error in exc.errors()
         ]
